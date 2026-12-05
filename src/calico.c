@@ -20,6 +20,8 @@ static bool prepared;
 static ProcessUtility_hook_type previous_utility;
 static bool installing_vectorfast;
 bool calico_enable_optimistic_reads = true;
+int calico_optimistic_usage_every = 16;
+int calico_optimistic_usage_countdown = 16;
 
 /*
  * vectorfast is an umbrella extension; vector retains ownership of its types
@@ -151,12 +153,27 @@ calico_request(void)
     calico_lifecycle_request();
 }
 
+/* Start the new interval at once (the countdown may hold PG_INT32_MAX from 0). */
+static void
+calico_optimistic_usage_every_assign(int newval, void *extra)
+{
+    calico_optimistic_usage_countdown = newval > 0 ? newval : PG_INT32_MAX;
+}
+
 void
 CalicoInit(void)
 {
     DefineCustomBoolVariable("calico.optimistic_reads",
         "Use Calico optimistic HNSW reads when the pool is active.", NULL,
         &calico_enable_optimistic_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("calico.optimistic_usage_every",
+        "Count one in this many successful optimistic reads as a use of its buffer, as a pin would.",
+        "Raises the buffer's usage count (up to the maximum) so that the clock sweep keeps "
+        "pages that optimistic reads use. Sampled because reading the buffer's state costs "
+        "a cache miss. 1 counts every read; 0 restores the earlier behavior, in which those "
+        "pages stay at usage count 0 or 1 and are evicted first.",
+        &calico_optimistic_usage_every, 16, 0, 1 << 20, PGC_USERSET, 0,
+        NULL, calico_optimistic_usage_every_assign, NULL);
     if (process_shared_preload_libraries_in_progress)
     {
         if (PG_VERSION_NUM < 180000 || PG_VERSION_NUM >= 200000 ||

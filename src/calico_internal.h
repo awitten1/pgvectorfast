@@ -114,6 +114,8 @@ extern void calico_interception_finish(void);
 extern void calico_install_bufmgr(void);
 extern void CalicoInit(void);
 extern __attribute__((visibility("hidden"))) bool calico_enable_optimistic_reads;
+extern __attribute__((visibility("hidden"))) int calico_optimistic_usage_every;
+extern __attribute__((visibility("hidden"))) int calico_optimistic_usage_countdown;
 extern BufferDesc *CalicoLookupAndOptimisticPin(SMgrRelation smgr,
     ForkNumber fork, BlockNumber block, bool *found, uint64 *version,
     uint32 *frame, void **entry);
@@ -853,23 +855,82 @@ calico_optimistic_lookup_batch_slots_noprefetch_linp(CalicoReadHandle *handle,
 {
     return calico_optimistic_lookup_batch_slots_impl(handle, blockNums, count, slotsOut, false, linpOffsets);
 }
+/*
+ * Count an optimistic read as a use of its buffer, as PinBuffer does: raise
+ * the usage count by one unless it is already BM_MAX_USAGE_COUNT.
+ *
+ * Optimistic reads take no pin, so without this the clock sweep never sees
+ * them: index pages that every search reads stay at usage count 0 or 1 while
+ * the heap pages the same searches fetch (with pins) climb to 5. Once the
+ * pool is smaller than the index and table, every miss then evicts index
+ * pages first, each of which is needed again at once.
+ *
+ * Best effort and pin-free: one relaxed load of the buffer state, and a single
+ * compare-and-swap only when the count can rise. If the header is locked (the
+ * sweep or a pin in progress) or the CAS loses a race, the bump is skipped,
+ * not retried. A bump that lands after the frame was reused only raises
+ * another page's count.
+ *
+ * Even when the count is already at the maximum, the load costs a cache miss:
+ * the BufferDesc array is far larger than the CPU caches (64 bytes a buffer),
+ * and a search validates thousands of reads, so doing this on every read cost
+ * 14-22% of in-memory throughput. Hence the sampling in
+ * calico_optimistic_note_read(): only one read in calico.optimistic_usage_every
+ * comes here. Pages that searches read often still reach the maximum.
+ */
+static inline __attribute__((always_inline)) void
+calico_note_optimistic_use(uint32 frame_id)
+{
+    BufferDesc *buf = GetBufferDescriptor(frame_id);
+    CalicoBufferState state = CALICO_READ_BUFFER_STATE(buf);
+
+    if (likely(BUF_STATE_GET_USAGECOUNT(state) >= BM_MAX_USAGE_COUNT) ||
+        (state & BM_LOCKED))
+        return;
+#if PG_VERSION_NUM >= 190000
+    (void) pg_atomic_compare_exchange_u64(&buf->state, &state,
+                                          state + BUF_USAGECOUNT_ONE);
+#else
+    (void) pg_atomic_compare_exchange_u32(&buf->state, &state,
+                                          state + BUF_USAGECOUNT_ONE);
+#endif
+}
+
+/* One successful optimistic read: every calico.optimistic_usage_every-th one,
+ * per backend, counts as a use of its buffer (0 turns this off). */
+static inline __attribute__((always_inline)) void
+calico_optimistic_note_read(uint32 frame_id)
+{
+    if (likely(--calico_optimistic_usage_countdown > 0))
+        return;
+    calico_optimistic_usage_countdown =
+        calico_optimistic_usage_every > 0 ? calico_optimistic_usage_every : PG_INT32_MAX;
+    if (calico_optimistic_usage_every > 0)
+        calico_note_optimistic_use(frame_id);
+}
+
 static inline __attribute__((always_inline)) bool
 calico_optimistic_validate(void *entryPtr,
                                    uint64 expectedVersion)
 {
     CalicoTranslationEntry *entry_ptr = (CalicoTranslationEntry *)entryPtr;
     uint64 current_val;
-    
+
     if (entry_ptr == NULL)
         return false;
-    
-    
+
+
     /* Read current entry value */
     pg_compiler_barrier();
     current_val = calico_load_entry(entry_ptr);
-    
+
     /* Compare with expected version - exact match required */
-    return (current_val == expectedVersion);
+    if (current_val != expectedVersion)
+        return false;
+
+    /* The read used the page: tell the clock sweep, sampled. */
+    calico_optimistic_note_read(CalicoGetFrameId(current_val));
+    return true;
 }
 
 #endif
