@@ -20,6 +20,7 @@ static bool prepared;
 static ProcessUtility_hook_type previous_utility;
 static bool installing_vectorfast;
 bool calico_enable_optimistic_reads = true;
+bool calico_optimistic_usage = true;
 
 /*
  * vectorfast is an umbrella extension; vector retains ownership of its types
@@ -157,6 +158,12 @@ CalicoInit(void)
     DefineCustomBoolVariable("calico.optimistic_reads",
         "Use Calico optimistic HNSW reads when the pool is active.", NULL,
         &calico_enable_optimistic_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("calico.optimistic_usage",
+        "Count each successful optimistic read as a use of its buffer, as a pin would.",
+        "Raises the buffer's usage count (up to the maximum) so that the clock sweep "
+        "keeps pages that optimistic reads use. Off reproduces the earlier behavior, in "
+        "which those pages stay at usage count 0 or 1 and are evicted first.",
+        &calico_optimistic_usage, true, PGC_USERSET, 0, NULL, NULL, NULL);
     if (process_shared_preload_libraries_in_progress)
     {
         if (PG_VERSION_NUM < 180000 || PG_VERSION_NUM >= 200000 ||
